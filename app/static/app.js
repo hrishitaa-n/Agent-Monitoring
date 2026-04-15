@@ -36,7 +36,12 @@ function setTokenStatus(message, isError = false) {
 function setResult(content, isError = false) {
     createResult.classList.remove("hidden");
     createResult.classList.toggle("error", isError);
-    createResult.innerHTML = content;
+    if (typeof content === "string") {
+        createResult.innerHTML = content;
+    } else {
+        // If content is an object, stringify it for display
+        createResult.innerHTML = `<pre>${escapeHtml(JSON.stringify(content, null, 2))}</pre>`;
+    }
 }
 
 function clearResult() {
@@ -65,6 +70,24 @@ function escapeHtml(value) {
         .replaceAll("'", "&#39;");
 }
 
+function formatApiResponse(data) {
+    if (Array.isArray(data)) {
+        // For arrays, map each item to JSON and join with separators
+        return data.map(item => `<pre>${escapeHtml(JSON.stringify(item, null, 2))}</pre>`).join("<hr>");
+    } else if (typeof data === "object" && data !== null) {
+        // For objects, stringify and wrap in pre
+        return `<pre>${escapeHtml(JSON.stringify(data, null, 2))}</pre>`;
+    } else if (typeof data === "string") {
+        // For strings, just escape
+        return `<p>${escapeHtml(data)}</p>`;
+    }
+    return `<p>${escapeHtml(String(data))}</p>`;
+}
+
+function formatResponseDisplay(title, data) {
+    return `<h3>${escapeHtml(title)}</h3>${formatApiResponse(data)}`;
+}
+
 function buildTicketUrl() {
     const params = new URLSearchParams();
     if (categoryFilter.value) {
@@ -89,7 +112,8 @@ async function loadStats() {
         const response = await fetch("/tickets/stats", { headers });
         const data = await response.json();
         if (!response.ok) {
-            throw new Error(data.detail || "Failed to load stats.");
+            const error = data.detail || JSON.stringify(data, null, 2);
+            throw new Error(error);
         }
         statTotal.textContent = data.total;
         statPending.textContent = data.pending_review;
@@ -106,49 +130,46 @@ async function loadStats() {
 }
 
 function renderTicket(ticket) {
-    const urgencyClass = ticket.urgency.toLowerCase();
-    const createdAt = new Date(ticket.created_at).toLocaleString();
-    const slaDueAt = new Date(ticket.sla_due_at).toLocaleString();
-    const showReviewActions = ticket.status === "needs_review";
-    const warningNote = ticket.urgency === "High"
+    const ticketId = ticket.ticket_id || ticket.id;
+    const urgencyClass = (ticket.urgency || "").toLowerCase();
+    const email = ticket.email || "Unknown";
+    const category = ticket.category || "Unknown";
+    const urgency = ticket.urgency || "Unknown";
+    const status = ticket.status || "Unknown";
+    const nextAction = ticket.next_action || "none";
+    const escalationHint = ticket.escalation_hint || false;
+    const showReviewActions = status === "needs_review";
+    const warningNote = escalationHint
         ? `<p class="warning-note">High priority ticket requires human attention.</p>`
         : "";
-    const escalationNote = ticket.urgency === "High"
-        ? `<p class="escalation-note">Escalation log created automatically for this ticket.</p>`
+    const escalationMsg = escalationHint
+        ? `<p class="escalation-note">Escalation alert: Immediate attention required.</p>`
         : "";
-    const slaNote = ticket.sla_breached
-        ? `<p class="sla-breach-note">SLA breached for human review. Due at ${escapeHtml(slaDueAt)}.</p>`
-        : `<p class="sla-note">Human review due by ${escapeHtml(slaDueAt)}.</p>`;
+    const nextActionNote = nextAction !== "none"
+        ? `<p class="note"><strong>Next Action:</strong> ${escapeHtml(nextAction)}</p>`
+        : "";
 
     return `
         <article class="ticket-card">
             <div class="ticket-topline">
                 <div>
-                    <div class="ticket-email">${escapeHtml(ticket.email)}</div>
-                    <div class="hint">${escapeHtml(createdAt)}</div>
+                    <div class="ticket-email">ID: ${escapeHtml(ticketId)} | ${escapeHtml(email)}</div>
+                    <div class="hint">Status: ${escapeHtml(status)}</div>
                 </div>
                 <div class="ticket-meta">
-                    <span class="pill">${escapeHtml(ticket.category)}</span>
-                    <span class="pill ${escapeHtml(urgencyClass)}">${escapeHtml(ticket.urgency)}</span>
-                    <span class="pill">${escapeHtml(ticket.status)}</span>
+                    <span class="pill">${escapeHtml(category)}</span>
+                    <span class="pill ${escapeHtml(urgencyClass)}">${escapeHtml(urgency)}</span>
+                    <span class="pill">${escapeHtml(status)}</span>
                 </div>
             </div>
-            <div class="ticket-section">
-                <h3>Ticket</h3>
-                <p>${escapeHtml(ticket.text)}</p>
-            </div>
-            <div class="ticket-section">
-                <h3>Draft Reply</h3>
-                <p>${escapeHtml(ticket.draft_reply || "No draft reply generated.")}</p>
-            </div>
             ${warningNote}
-            ${escalationNote}
-            ${slaNote}
+            ${escalationMsg}
+            ${nextActionNote}
             ${showReviewActions ? `
                 <div class="review-actions">
-                    <button class="primary-button" type="button" onclick="approveTicket(${ticket.id})">Approve</button>
-                    <button class="secondary-button" type="button" onclick="editTicket(${ticket.id})">Edit</button>
-                    <button class="secondary-button" type="button" onclick="closeTicket(${ticket.id})">Close</button>
+                    <button class="primary-button" type="button" onclick="approveTicket(${ticketId})">Approve</button>
+                    <button class="secondary-button" type="button" onclick="editTicket(${ticketId})">Edit</button>
+                    <button class="secondary-button" type="button" onclick="closeTicket(${ticketId})">Close</button>
                 </div>
             ` : ""}
         </article>
@@ -157,7 +178,7 @@ function renderTicket(ticket) {
 
 function cacheTickets(tickets) {
     ticketCache.clear();
-    tickets.forEach((ticket) => ticketCache.set(ticket.id, ticket));
+    tickets.forEach((ticket) => ticketCache.set(ticket.ticket_id || ticket.id, ticket));
 }
 
 async function loadTickets(mode = "list") {
@@ -186,7 +207,8 @@ async function loadTickets(mode = "list") {
         const response = await fetch(url, { headers });
         const data = await response.json();
         if (!response.ok) {
-            throw new Error(data.detail || "Failed to load tickets.");
+            const errorMsg = data.detail || JSON.stringify(data, null, 2);
+            throw new Error(errorMsg);
         }
 
         cacheTickets(data);
@@ -215,7 +237,8 @@ async function patchReview(ticketId, payload) {
     });
     const data = await response.json();
     if (!response.ok) {
-        throw new Error(data.detail || "Failed to review ticket.");
+        const errorMsg = data.detail || JSON.stringify(data, null, 2);
+        throw new Error(errorMsg);
     }
     return data;
 }
@@ -225,13 +248,11 @@ async function approveTicket(ticketId) {
         const data = await patchReview(ticketId, { status: "approved" });
         setResult(`
             <h3>Ticket Approved</h3>
-            <p><strong>Category:</strong> ${escapeHtml(data.category)}</p>
-            <p><strong>Urgency:</strong> ${escapeHtml(data.urgency)}</p>
-            <p><strong>Status:</strong> ${escapeHtml(data.status)}</p>
+            ${formatApiResponse(data)}
         `);
         await loadTickets(statusFilter.value === "needs_review" ? "review" : "list");
     } catch (error) {
-        setResult(`<h3>Review Failed</h3><p>${escapeHtml(error.message)}</p>`, true);
+        setResult(`<h3>Review Failed</h3><pre>${escapeHtml(error.message)}</pre>`, true);
     }
 }
 
@@ -240,13 +261,11 @@ async function closeTicket(ticketId) {
         const data = await patchReview(ticketId, { status: "closed" });
         setResult(`
             <h3>Ticket Closed</h3>
-            <p><strong>Category:</strong> ${escapeHtml(data.category)}</p>
-            <p><strong>Urgency:</strong> ${escapeHtml(data.urgency)}</p>
-            <p><strong>Status:</strong> ${escapeHtml(data.status)}</p>
+            ${formatApiResponse(data)}
         `);
         await loadTickets(statusFilter.value === "needs_review" ? "review" : "list");
     } catch (error) {
-        setResult(`<h3>Close Failed</h3><p>${escapeHtml(error.message)}</p>`, true);
+        setResult(`<h3>Close Failed</h3><pre>${escapeHtml(error.message)}</pre>`, true);
     }
 }
 
@@ -257,17 +276,17 @@ async function editTicket(ticketId) {
         return;
     }
 
-    const category = window.prompt("Update category: Billing, Technical, or General", currentTicket.category);
+    const category = window.prompt("Update category: Billing, Technical, or General", currentTicket.category || "General");
     if (category === null) {
         return;
     }
 
-    const urgency = window.prompt("Update urgency: High, Medium, or Low", currentTicket.urgency);
+    const urgency = window.prompt("Update urgency: High, Medium, or Low", currentTicket.urgency || "Low");
     if (urgency === null) {
         return;
     }
 
-    const draftReply = window.prompt("Edit the draft reply before approval", currentTicket.draft_reply || "");
+    const draftReply = window.prompt("Edit the draft reply before approval", "");
     if (draftReply === null) {
         return;
     }
@@ -281,14 +300,11 @@ async function editTicket(ticketId) {
         });
         setResult(`
             <h3>Ticket Reviewed</h3>
-            <p><strong>Category:</strong> ${escapeHtml(data.category)}</p>
-            <p><strong>Urgency:</strong> ${escapeHtml(data.urgency)}</p>
-            <p><strong>Status:</strong> ${escapeHtml(data.status)}</p>
-            <p><strong>Draft Reply:</strong> ${escapeHtml(data.draft_reply)}</p>
+            ${formatApiResponse(data)}
         `);
         await loadTickets(statusFilter.value === "needs_review" ? "review" : "list");
     } catch (error) {
-        setResult(`<h3>Review Failed</h3><p>${escapeHtml(error.message)}</p>`, true);
+        setResult(`<h3>Review Failed</h3><pre>${escapeHtml(error.message)}</pre>`, true);
     }
 }
 
@@ -315,7 +331,10 @@ ticketForm.addEventListener("submit", async (event) => {
         const headers = getHeaders();
         const payload = {
             email: emailInput.value.trim(),
-            text: textInput.value.trim(),
+            ticket_text: textInput.value.trim(),
+            source: "web_portal",
+            previous_stage: "lead",
+            conversation_context: null,
         };
 
         const response = await fetch("/tickets/", {
@@ -325,21 +344,21 @@ ticketForm.addEventListener("submit", async (event) => {
         });
         const data = await response.json();
         if (!response.ok) {
-            throw new Error(data.detail || "Failed to create ticket.");
+            const errorMsg = data.detail || JSON.stringify(data, null, 2);
+            throw new Error(errorMsg);
         }
 
+        // Display the full response using proper formatting
         setResult(`
-            <h3>Ticket Created</h3>
-            <p><strong>Category:</strong> ${escapeHtml(data.category)}</p>
-            <p><strong>Urgency:</strong> ${escapeHtml(data.urgency)}</p>
-            <p><strong>Status:</strong> ${escapeHtml(data.status)}</p>
-            <p><strong>Draft Reply:</strong> ${escapeHtml(data.draft_reply)}</p>
+            <h3>Ticket Created Successfully</h3>
+            ${formatApiResponse(data)}
         `);
 
         ticketForm.reset();
         await loadTickets();
     } catch (error) {
-        setResult(`<h3>Request Failed</h3><p>${escapeHtml(error.message)}</p>`, true);
+        const errorDisplay = error instanceof Error ? error.message : JSON.stringify(error, null, 2);
+        setResult(`<h3>Request Failed</h3><pre>${escapeHtml(errorDisplay)}</pre>`, true);
     }
 });
 

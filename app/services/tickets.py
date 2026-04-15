@@ -55,6 +55,7 @@ FALLBACK_CLASSIFICATION = {
         "Thank you for contacting support. We have received your ticket and "
         "a team member will review it shortly."
     ),
+    "confidence": 0.5,
 }
 HIGH_PRIORITY_REASON = "High urgency detected"
 SLA_HOURS = {
@@ -62,6 +63,14 @@ SLA_HOURS = {
     "Medium": 4,
     "Low": 24,
 }
+
+
+def _confidence_for_urgency(urgency: str) -> float:
+    return {
+        "High": 0.85,
+        "Medium": 0.75,
+        "Low": 0.65,
+    }.get(urgency, 0.5)
 
 
 def _extract_llm_json(content: str) -> dict:
@@ -124,9 +133,10 @@ def calibrate_urgency(text: str, predicted_urgency: str) -> str:
     return predicted_urgency
 
 
-async def classify_ticket(text: str) -> dict:
+async def classify_ticket(text: str, context: str | None = None) -> dict:
     if not OPENROUTER_API_KEY:
-        logger.warning("OPENROUTER_API_KEY not configured, using fallback classification")
+        logger.warning(
+            "OPENROUTER_API_KEY not configured, using fallback classification")
         return FALLBACK_CLASSIFICATION.copy()
 
     prompt = (
@@ -140,9 +150,10 @@ async def classify_ticket(text: str) -> dict:
         "- Low: general question, minor inconvenience, feature request, or non-blocking issue.\n"
         "Do not choose High unless the ticket clearly indicates serious business impact or an urgent blocking problem.\n"
         "draft_reply should be a short professional first response to the customer.\n"
-        "Ticket text:\n"
-        f"{text}"
     )
+    if context:
+        prompt += f"Conversation context: {context}\n"
+    prompt += f"Ticket text:\n{text}"
 
     try:
         async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
@@ -171,7 +182,10 @@ async def classify_ticket(text: str) -> dict:
         logger.info("Raw LLM output: %s", raw_result)
         normalized = normalize_classification(raw_result)
         normalized["urgency"] = calibrate_urgency(text, normalized["urgency"])
+        normalized["confidence"] = _confidence_for_urgency(
+            normalized["urgency"])
         logger.info("Urgency calibrated to %s", normalized["urgency"])
+        logger.info("Assigned confidence score: %s", normalized["confidence"])
         return normalized
     except (httpx.HTTPError, KeyError, IndexError, ValueError, json.JSONDecodeError) as exc:
         logger.exception("Falling back after ticket classification failure")
@@ -260,7 +274,8 @@ def apply_ticket_sort(query, sort_by: str | None):
 def search_tickets(db: Session, query_text: str):
     term = f"%{query_text.strip()}%"
     query = db.query(Ticket).filter(
-        or_(Ticket.text.ilike(term), Ticket.email.ilike(term), Ticket.draft_reply.ilike(term))
+        or_(Ticket.text.ilike(term), Ticket.email.ilike(
+            term), Ticket.draft_reply.ilike(term))
     )
     return query.order_by(Ticket.created_at.desc()).all()
 
@@ -275,10 +290,12 @@ def get_ticket_stats(db: Session) -> dict:
     tickets = db.query(Ticket).all()
     total = len(tickets)
     high_priority = sum(1 for ticket in tickets if ticket.urgency == "High")
-    pending_review = sum(1 for ticket in tickets if ticket.status == "needs_review")
+    pending_review = sum(
+        1 for ticket in tickets if ticket.status == "needs_review")
     billing = sum(1 for ticket in tickets if ticket.category == "Billing")
     breached = sum(1 for ticket in tickets if is_sla_breached(ticket))
-    escalated = db.query(func.count(EscalationLog.id)).filter(EscalationLog.escalate == "true").scalar() or 0
+    escalated = db.query(func.count(EscalationLog.id)).filter(
+        EscalationLog.escalate == "true").scalar() or 0
     return {
         "total": total,
         "high_priority": high_priority,
